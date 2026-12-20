@@ -6,10 +6,12 @@ on:
     inputs:
       model:
         description: "Samsung device model (e.g. SM-S928B)"
+        default: "SM-A346E"
         required: true
         type: string
       region:
         description: "Region / CSC code (e.g. THL)"
+        default: "THL"
         required: true
         type: string
 
