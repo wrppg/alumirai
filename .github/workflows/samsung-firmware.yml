@@ -1,14 +1,14 @@
-name: Samsung Firmware Analyzer
+name: Samsung Firmware Check
 
 on:
   workflow_dispatch:
     inputs:
       model:
-        description: Samsung device model (e.g. SM-S928B)
+        description: "Samsung model (e.g. SM-A346E)"
         required: true
         type: string
       region:
-        description: CSC region (e.g. THL, XAA, EUX)
+        description: "CSC / region (e.g. THL)"
         required: true
         type: string
 
@@ -20,257 +20,234 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  analyze:
+  check-firmware:
     runs-on: ubuntu-latest
-
-    env:
-      MODEL: ${{ inputs.model }}
-      REGION: ${{ inputs.region }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
 
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y jq curl unzip
 
-      # ----------------------------------------
-      # Download samloader from GitHub Releases
-      # ----------------------------------------
-      - name: Install samloader
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Download samloader-rs
+        shell: bash
         run: |
           set -euo pipefail
 
-          API="https://api.github.com/repos/topjohnwu/samloader-rs/releases/latest"
+          RELEASE="$(curl -fsSL \
+            https://api.github.com/repos/topjohnwu/samloader-rs/releases/latest)"
 
-          curl -fsSL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            "$API" > samloader-release.json
+          URL="$(jq -r '
+            .assets[]
+            | select(.name | test("linux-x86_64\\.zip$"))
+            | .browser_download_url
+          ' <<< "$RELEASE" | head -n 1)"
 
-          URL=$(jq -r '
-            [.assets[]
-              | select(.name | test("linux-x86_64\\.zip$"))
-              | .browser_download_url][0] // empty
-          ' samloader-release.json)
-
-          if [ -z "$URL" ]; then
-            echo "::error::Cannot find Linux x86_64 samloader release"
-            exit 1
-          fi
-
+          test -n "$URL"
           curl -fL "$URL" -o samloader.zip
+          unzip -o samloader.zip -d samloader-bin
 
-          mkdir -p "$HOME/.local/bin"
-          unzip -oq samloader.zip -d samloader-bin
+          BIN="$(find samloader-bin -type f -name samloader | head -n 1)"
+          test -n "$BIN"
+          chmod +x "$BIN"
 
-          BIN=$(find samloader-bin -type f -name samloader | head -n 1)
+          echo "SAMLOADER=$PWD/$BIN" >> "$GITHUB_ENV"
 
-          if [ -z "$BIN" ]; then
-            echo "::error::samloader binary not found"
-            exit 1
-          fi
-
-          install -m 755 "$BIN" "$HOME/.local/bin/samloader"
-
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-          samloader --version
-
-      # ----------------------------------------
-      # Check firmware update
-      # ----------------------------------------
-      - name: Check firmware update
+      - name: Check latest firmware
         id: firmware
+        shell: bash
+        env:
+          MODEL: ${{ inputs.model }}
+          REGION: ${{ inputs.region }}
         run: |
           set -euo pipefail
 
-          VERSION=$(samloader check-update \
+          OUTPUT="$("$SAMLOADER" check-update \
             --model "$MODEL" \
-            --region "$REGION")
+            --region "$REGION" 2>&1)" || {
+              echo "$OUTPUT"
+              exit 1
+            }
 
-          VERSION=$(echo "$VERSION" | tr -d '\r\n')
+          echo "$OUTPUT"
 
-          if [ -z "$VERSION" ]; then
-            echo "::error::Firmware version is empty"
+          VERSION="$(grep -Eo \
+            '[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9]+' \
+            <<< "$OUTPUT" | tail -n 1)"
+
+          if [[ -z "$VERSION" ]]; then
+            echo "::error::Could not parse firmware version"
             exit 1
           fi
-
-          echo "Firmware version: $VERSION"
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "model=$MODEL" >> "$GITHUB_OUTPUT"
+          echo "region=$REGION" >> "$GITHUB_OUTPUT"
 
-      # ----------------------------------------
-      # Check existing firmware records
-      # ----------------------------------------
-      - name: Check firmware record
-        id: record
+      - name: Check firmware history
+        id: history
+        env:
+          MODEL: ${{ inputs.model }}
+          REGION: ${{ inputs.region }}
+          VERSION: ${{ steps.firmware.outputs.version }}
         run: |
           set -euo pipefail
 
-          FILE="firmware-records.json"
+          DB="firmware-records.json"
 
-          if [ ! -f "$FILE" ]; then
-            echo '[]' > "$FILE"
+          if [[ ! -f "$DB" ]]; then
+            echo '{"records":[]}' > "$DB"
           fi
-
-          jq -e 'type == "array"' "$FILE" > /dev/null
-
-          VERSION="${{ steps.firmware.outputs.version }}"
 
           if jq -e \
             --arg model "$MODEL" \
             --arg region "$REGION" \
             --arg version "$VERSION" \
-            'any(.[]; .model == $model
-              and .region == $region
-              and .version == $version)' \
-            "$FILE" > /dev/null; then
-
-            echo "Firmware already exists in records."
-
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-
-            {
-              echo "## Firmware already analyzed"
-              echo ""
-              echo "- Model: \`$MODEL\`"
-              echo "- Region: \`$REGION\`"
-              echo "- Version: \`$VERSION\`"
-              echo ""
-              echo "No download was performed."
-            } >> "$GITHUB_STEP_SUMMARY"
-
+            '.records[]? |
+              select(
+                .model == $model and
+                .region == $region and
+                .version == $version
+              )' "$DB" >/dev/null; then
+            echo "already_recorded=true" >> "$GITHUB_OUTPUT"
           else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "already_recorded=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # ----------------------------------------
-      # Download firmware
-      # ----------------------------------------
+      - name: Skip if firmware already recorded
+        if: steps.history.outputs.already_recorded == 'true'
+        run: |
+          echo "## Firmware check" >> "$GITHUB_STEP_SUMMARY"
+          echo "This firmware version is already recorded." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Model: ${{ inputs.model }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Region: ${{ inputs.region }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: ${{ steps.firmware.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Download firmware
-        if: steps.record.outputs.exists == 'false'
+        if: steps.history.outputs.already_recorded == 'false'
+        env:
+          MODEL: ${{ inputs.model }}
+          REGION: ${{ inputs.region }}
+          VERSION: ${{ steps.firmware.outputs.version }}
         run: |
           set -euo pipefail
 
-          samloader download \
+          mkdir -p firmware
+
+          "$SAMLOADER" download \
             --no-extract \
             --model "$MODEL" \
             --region "$REGION" \
-            --version "${{ steps.firmware.outputs.version }}" \
-            --out-file firmware.zip
+            --version "$VERSION" \
+            --out-dir firmware
 
-          test -s firmware.zip
+          FIRMWARE="$(find firmware -type f -iname '*.zip' | head -n 1)"
 
-      # ----------------------------------------
-      # Install Samsung Firmware Analyzer
-      # ----------------------------------------
-      - name: Install Samsung Firmware Analyzer
-        if: steps.record.outputs.exists == 'false'
+          if [[ -z "$FIRMWARE" ]]; then
+            echo "::error::Firmware ZIP was not found"
+            find firmware -maxdepth 2 -type f
+            exit 1
+          fi
+
+          echo "FIRMWARE=$PWD/$FIRMWARE" >> "$GITHUB_ENV"
+
+      - name: Download Samsung Firmware Analyzer
+        if: steps.history.outputs.already_recorded == 'false'
         run: |
           set -euo pipefail
 
-          API="https://api.github.com/repos/fthomys/samsung-firmware-analyzer/releases?per_page=20"
+          RELEASES="$(curl -fsSL \
+            'https://api.github.com/repos/fthomys/samsung-firmware-analyzer/releases?per_page=20')"
 
-          curl -fsSL "$API" > sfa-releases.json
+          URL="$(jq -r '
+            [
+              .[]
+              | .assets[]
+              | select(.name | test("-linux-x86_64\\.tar\\.gz$"))
+              | .browser_download_url
+            ][0] // empty
+          ' <<< "$RELEASES")"
 
-          URL=$(jq -r '
-            [.[] | .assets[]
-              | select(.name | test("linux-x86_64\\.tar\\.gz$"))
-              | .browser_download_url][0] // empty
-          ' sfa-releases.json)
-
-          if [ -z "$URL" ]; then
-            echo "::error::Cannot find Linux x86_64 SFA release"
+          if [[ -z "$URL" ]]; then
+            echo "::error::No Linux x86-64 SFA release asset found"
             exit 1
           fi
 
           curl -fL "$URL" -o sfa.tar.gz
-
           mkdir -p sfa-bin
           tar -xzf sfa.tar.gz -C sfa-bin
 
-          BIN=$(find sfa-bin -type f -name sfa | head -n 1)
+          SFA="$(find sfa-bin -type f -name sfa | head -n 1)"
+          test -n "$SFA"
+          chmod +x "$SFA"
 
-          if [ -z "$BIN" ]; then
-            echo "::error::SFA binary not found"
-            exit 1
-          fi
+          echo "SFA=$PWD/$SFA" >> "$GITHUB_ENV"
 
-          install -m 755 "$BIN" /usr/local/bin/sfa
-
-          sfa --help
-
-      # ----------------------------------------
-      # Analyze firmware
-      # ----------------------------------------
       - name: Analyze firmware
-        if: steps.record.outputs.exists == 'false'
+        if: steps.history.outputs.already_recorded == 'false'
+        id: analyze
+        shell: bash
         run: |
           set -euo pipefail
 
-          sfa firmware.zip 2>&1 | tee firmware-report.txt
+          "$SFA" "$FIRMWARE" 2>&1 | tee firmware-report.txt
 
-      # ----------------------------------------
-      # Add report to GitHub Actions summary
-      # ----------------------------------------
-      - name: Publish analysis report
-        if: steps.record.outputs.exists == 'false'
+      - name: Add report to job summary
+        if: steps.history.outputs.already_recorded == 'false'
         run: |
           {
-            echo "# Samsung Firmware Analysis"
-            echo ""
-            echo "| Property | Value |"
-            echo "|---|---|"
-            echo "| Model | $MODEL |"
-            echo "| Region | $REGION |"
-            echo "| Firmware | ${{ steps.firmware.outputs.version }} |"
-            echo ""
-            echo "## Analysis Report"
-            echo ""
+            echo "## Samsung Firmware Analysis"
+            echo
+            echo "- Model: ${{ inputs.model }}"
+            echo "- Region: ${{ inputs.region }}"
+            echo "- Version: ${{ steps.firmware.outputs.version }}"
+            echo
             echo '```text'
             cat firmware-report.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # ----------------------------------------
-      # Save successful firmware record
-      # ----------------------------------------
-      - name: Save firmware record
-        if: steps.record.outputs.exists == 'false'
+      - name: Record firmware version
+        if: steps.history.outputs.already_recorded == 'false'
         env:
-          GH_TOKEN: ${{ github.token }}
+          MODEL: ${{ inputs.model }}
+          REGION: ${{ inputs.region }}
+          VERSION: ${{ steps.firmware.outputs.version }}
         run: |
           set -euo pipefail
 
-          FILE="firmware-records.json"
-          VERSION="${{ steps.firmware.outputs.version }}"
+          DB="firmware-records.json"
 
           jq \
             --arg model "$MODEL" \
             --arg region "$REGION" \
             --arg version "$VERSION" \
-            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            '. + [{
-              model: $model,
-              region: $region,
-              version: $version,
-              analyzed_at: $date
-            }]' "$FILE" > records.tmp
+            '.records += [{
+              "model": $model,
+              "region": $region,
+              "version": $version,
+              "checked_at": (now | todate)
+            }]' "$DB" > "$DB.tmp"
 
-          mv records.tmp "$FILE"
+          mv "$DB.tmp" "$DB"
+
+      - name: Commit firmware history
+        if: steps.history.outputs.already_recorded == 'false'
+        run: |
+          set -euo pipefail
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add "$FILE"
+          git add firmware-records.json
 
-          if ! git diff --cached --quiet; then
-            git commit -m "Add firmware record: $MODEL $REGION $VERSION"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+          if git diff --cached --quiet; then
+            echo "No history changes"
+            exit 0
           fi
+
+          git commit -m "Record firmware ${{ steps.firmware.outputs.version }}"
+          git push
