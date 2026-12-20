@@ -1,0 +1,308 @@
+name: Samsung Firmware Downloader & Analyzer
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Samsung device model (e.g. SM-S928B)"
+        required: true
+        type: string
+
+      region:
+        description: "Region / CSC code (e.g. THL)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: Download & Analyze Firmware
+    runs-on: ubuntu-24.04
+
+    env:
+      MODEL: ${{ inputs.model }}
+      REGION: ${{ inputs.region }}
+
+    steps:
+      # --------------------------------
+      # Checkout
+      # --------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # --------------------------------
+      # Validate inputs
+      # --------------------------------
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          [[ "$MODEL" =~ ^[A-Za-z0-9_-]+$ ]] || {
+            echo "::error::Invalid model name"
+            exit 1
+          }
+
+          [[ "$REGION" =~ ^[A-Za-z0-9_-]+$ ]] || {
+            echo "::error::Invalid region"
+            exit 1
+          }
+
+      # --------------------------------
+      # Install dependencies
+      # --------------------------------
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl jq unzip
+
+          mkdir -p tools firmware reports
+
+      # --------------------------------
+      # Download samloader from Releases
+      # --------------------------------
+      - name: Download samloader-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPO="topjohnwu/samloader-rs"
+          API="https://api.github.com/repos/$REPO/releases/latest"
+
+          echo "Fetching latest samloader release..."
+
+          curl -fsSL "$API" -o tools/samloader-release.json
+
+          VERSION=$(jq -r '.tag_name' tools/samloader-release.json)
+
+          ASSET=$(jq -r '
+            .assets[]
+            | select(.name | test("^samloader-v.*-linux-x86_64\\.zip$"))
+            | .browser_download_url
+          ' tools/samloader-release.json | head -n 1)
+
+          if [ -z "$ASSET" ]; then
+            echo "::error::Linux x86_64 samloader release asset not found"
+            exit 1
+          fi
+
+          echo "Release: $VERSION"
+          echo "Asset: $ASSET"
+
+          curl -fL "$ASSET" -o tools/samloader.zip
+
+          mkdir -p tools/samloader
+          unzip -o tools/samloader.zip -d tools/samloader
+
+          SAMLOADER_BIN=$(find tools/samloader -type f -name samloader | head -n 1)
+
+          if [ -z "$SAMLOADER_BIN" ]; then
+            echo "::error::samloader binary not found"
+            exit 1
+          fi
+
+          chmod +x "$SAMLOADER_BIN"
+
+          echo "SAMLOADER_BIN=$GITHUB_WORKSPACE/$SAMLOADER_BIN" >> "$GITHUB_ENV"
+
+          "$SAMLOADER_BIN" --version
+
+      # --------------------------------
+      # Download firmware
+      # --------------------------------
+      - name: Download Samsung Firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SAMLOADER_BIN" download \
+            --model "$MODEL" \
+            --region "$REGION" \
+            --threads 8 \
+            --no-extract \
+            --out-dir "$GITHUB_WORKSPACE/firmware"
+
+      # --------------------------------
+      # Locate firmware ZIP
+      # --------------------------------
+      - name: Locate firmware
+        id: firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t files < <(
+            find firmware -type f -name '*.zip'
+          )
+
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one firmware ZIP"
+            printf '%s\n' "${files[@]}"
+            exit 1
+          fi
+
+          FIRMWARE_FILE="${files[0]}"
+
+          echo "file=$FIRMWARE_FILE" >> "$GITHUB_OUTPUT"
+
+          echo "Firmware: $FIRMWARE_FILE"
+
+      # --------------------------------
+      # Download SFA from Releases
+      # --------------------------------
+      - name: Download Samsung Firmware Analyzer
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPO="fthomys/samsung-firmware-analyzer"
+          API="https://api.github.com/repos/$REPO/releases/latest"
+
+          echo "Fetching latest SFA release..."
+
+          curl -fsSL "$API" -o tools/sfa-release.json
+
+          VERSION=$(jq -r '.tag_name' tools/sfa-release.json)
+
+          ASSET=$(jq -r '
+            .assets[]
+            | select(
+                (.name | test("linux.*(x86_64|amd64)|((x86_64|amd64).*linux)"; "i"))
+                and
+                (.name | test("\\.(tar\\.gz|tgz|tar\\.xz|zip)$"; "i"))
+                and
+                (.name | test("source|sha256|checksum"; "i") | not)
+              )
+            | .browser_download_url
+          ' tools/sfa-release.json | head -n 1)
+
+          if [ -z "$ASSET" ]; then
+            echo "::error::No Linux x86_64 SFA release archive found"
+            echo "Available release assets:"
+            jq -r '.assets[].name' tools/sfa-release.json
+            exit 1
+          fi
+
+          echo "Release: $VERSION"
+          echo "Asset: $ASSET"
+
+          curl -fL "$ASSET" -o tools/sfa-archive
+
+          mkdir -p tools/sfa
+
+          case "$ASSET" in
+            *.tar.gz|*.tgz)
+              tar -xzf tools/sfa-archive -C tools/sfa
+              ;;
+            *.tar.xz)
+              tar -xJf tools/sfa-archive -C tools/sfa
+              ;;
+            *.zip)
+              unzip -o tools/sfa-archive -d tools/sfa
+              ;;
+            *)
+              echo "::error::Unsupported SFA archive format"
+              exit 1
+              ;;
+          esac
+
+          SFA_BIN=$(find tools/sfa -type f -name sfa -perm /111 | head -n 1)
+
+          if [ -z "$SFA_BIN" ]; then
+            echo "::error::SFA executable not found in release archive"
+            find tools/sfa -type f
+            exit 1
+          fi
+
+          chmod +x "$SFA_BIN"
+
+          echo "SFA_BIN=$GITHUB_WORKSPACE/$SFA_BIN" >> "$GITHUB_ENV"
+
+          "$GITHUB_WORKSPACE/$SFA_BIN" --help
+
+      # --------------------------------
+      # Analyze firmware
+      # --------------------------------
+      - name: Analyze Firmware
+        id: analyze
+        env:
+          FIRMWARE_FILE: ${{ steps.firmware.outputs.file }}
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          REPORT="reports/firmware-report.md"
+
+          {
+            echo "# Samsung Firmware Analysis"
+            echo
+            echo "## Device Information"
+            echo
+            echo "- Model: $MODEL"
+            echo "- Region: $REGION"
+            echo "- Firmware: $(basename "$FIRMWARE_FILE")"
+            echo "- Date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo
+            echo "---"
+            echo
+            echo "## SFA Analysis"
+            echo
+            echo '```text'
+          } > "$REPORT"
+
+          echo "Starting SFA analysis..."
+
+          set +e
+
+          "$SFA_BIN" "$FIRMWARE_FILE" \
+            2>&1 | tee /tmp/sfa-output.txt
+
+          SFA_STATUS=${PIPESTATUS[0]}
+
+          set -e
+
+          cat /tmp/sfa-output.txt >> "$REPORT"
+
+          {
+            echo
+            echo '```'
+            echo
+            echo "---"
+            echo
+            echo "## Analysis Status"
+            echo
+            echo "- SFA exit code: $SFA_STATUS"
+          } >> "$REPORT"
+
+          echo "status=$SFA_STATUS" >> "$GITHUB_OUTPUT"
+
+          if [ "$SFA_STATUS" -ne 0 ]; then
+            echo "::error::SFA analysis failed"
+            exit "$SFA_STATUS"
+          fi
+
+      # --------------------------------
+      # Upload firmware
+      # --------------------------------
+      - name: Upload Firmware
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: samsung-firmware-${{ inputs.model }}-${{ inputs.region }}
+          path: firmware/*.zip
+          if-no-files-found: warn
+          retention-days: 7
+
+      # --------------------------------
+      # Upload SFA Report
+      # --------------------------------
+      - name: Upload SFA Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: samsung-firmware-report-${{ inputs.model }}-${{ inputs.region }}
+          path: reports/firmware-report.md
+          if-no-files-found: warn
+          retention-days: 30
