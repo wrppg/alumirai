@@ -1,26 +1,27 @@
-name: Samsung Firmware Downloader & Analyzer
+name: Samsung Firmware Analyzer
 
 on:
   workflow_dispatch:
     inputs:
       model:
-        description: "Samsung device model (e.g. SM-A346E)"
-        default: "SM-A346E"
+        description: Samsung device model (e.g. SM-S928B)
         required: true
         type: string
       region:
-        description: "Region / CSC code (e.g. THL)"
-        default: "THL"
+        description: CSC region (e.g. THL, XAA, EUX)
         required: true
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: firmware-${{ inputs.model }}-${{ inputs.region }}
+  cancel-in-progress: false
+
 jobs:
-  firmware:
-    name: Download, Analyze & Release Firmware
-    runs-on: ubuntu-24.04
+  analyze:
+    runs-on: ubuntu-latest
 
     env:
       MODEL: ${{ inputs.model }}
@@ -29,399 +30,247 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Validate inputs
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          [[ "$MODEL" =~ ^[A-Za-z0-9_-]+$ ]] || {
-            echo "::error::Invalid model name"
-            exit 1
-          }
-
-          [[ "$REGION" =~ ^[A-Za-z0-9_-]+$ ]] || {
-            echo "::error::Invalid region"
-            exit 1
-          }
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Install dependencies
-        shell: bash
         run: |
-          set -euo pipefail
-
           sudo apt-get update
-          sudo apt-get install -y curl jq unzip
+          sudo apt-get install -y jq curl unzip
 
-          mkdir -p tools firmware reports
-
-      # Download samloader-rs prebuilt binary from GitHub Releases
-      - name: Download samloader-rs
-        shell: bash
+      # ----------------------------------------
+      # Download samloader from GitHub Releases
+      # ----------------------------------------
+      - name: Install samloader
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          REPO="topjohnwu/samloader-rs"
+          API="https://api.github.com/repos/topjohnwu/samloader-rs/releases/latest"
 
           curl -fsSL \
-            "https://api.github.com/repos/${REPO}/releases/latest" \
-            -o tools/samloader-release.json
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$API" > samloader-release.json
 
-          VERSION=$(jq -r '.tag_name' tools/samloader-release.json)
+          URL=$(jq -r '
+            [.assets[]
+              | select(.name | test("linux-x86_64\\.zip$"))
+              | .browser_download_url][0] // empty
+          ' samloader-release.json)
 
-          ASSET=$(jq -r '
-            .assets[]
-            | select(
-                .name
-                | test("^samloader-v.*-linux-x86_64\\.(tar\\.xz|zip)$"; "i")
-              )
-            | .browser_download_url
-          ' tools/samloader-release.json | head -n 1)
-
-          if [ -z "$ASSET" ]; then
-            echo "::error::Linux x86_64 samloader release asset not found"
-            jq -r '.assets[].name' tools/samloader-release.json
+          if [ -z "$URL" ]; then
+            echo "::error::Cannot find Linux x86_64 samloader release"
             exit 1
           fi
 
-          echo "samloader release: $VERSION"
-          echo "Downloading: $ASSET"
+          curl -fL "$URL" -o samloader.zip
 
-          curl -fL "$ASSET" -o tools/samloader-archive
+          mkdir -p "$HOME/.local/bin"
+          unzip -oq samloader.zip -d samloader-bin
 
-          mkdir -p tools/samloader
+          BIN=$(find samloader-bin -type f -name samloader | head -n 1)
 
-          case "$ASSET" in
-            *.tar.xz)
-              tar -xJf tools/samloader-archive -C tools/samloader
-              ;;
-            *.zip)
-              unzip -o tools/samloader-archive -d tools/samloader
-              ;;
-          esac
-
-          SAMLOADER_BIN=$(find tools/samloader -type f -name samloader | head -n 1)
-
-          if [ -z "$SAMLOADER_BIN" ]; then
-            echo "::error::samloader executable not found"
-            find tools/samloader -type f
+          if [ -z "$BIN" ]; then
+            echo "::error::samloader binary not found"
             exit 1
           fi
 
-          chmod +x "$SAMLOADER_BIN"
+          install -m 755 "$BIN" "$HOME/.local/bin/samloader"
 
-          echo "SAMLOADER_BIN=$GITHUB_WORKSPACE/$SAMLOADER_BIN" >> "$GITHUB_ENV"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-          "$SAMLOADER_BIN" --version
+          samloader --version
 
-      # Download Samsung firmware
-      - name: Download Samsung Firmware
-        shell: bash
+      # ----------------------------------------
+      # Check firmware update
+      # ----------------------------------------
+      - name: Check firmware update
+        id: firmware
         run: |
           set -euo pipefail
 
-          cd firmware
+          VERSION=$(samloader check-update \
+            --model "$MODEL" \
+            --region "$REGION")
 
-          "$SAMLOADER_BIN" download \
+          VERSION=$(echo "$VERSION" | tr -d '\r\n')
+
+          if [ -z "$VERSION" ]; then
+            echo "::error::Firmware version is empty"
+            exit 1
+          fi
+
+          echo "Firmware version: $VERSION"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # ----------------------------------------
+      # Check existing firmware records
+      # ----------------------------------------
+      - name: Check firmware record
+        id: record
+        run: |
+          set -euo pipefail
+
+          FILE="firmware-records.json"
+
+          if [ ! -f "$FILE" ]; then
+            echo '[]' > "$FILE"
+          fi
+
+          jq -e 'type == "array"' "$FILE" > /dev/null
+
+          VERSION="${{ steps.firmware.outputs.version }}"
+
+          if jq -e \
+            --arg model "$MODEL" \
+            --arg region "$REGION" \
+            --arg version "$VERSION" \
+            'any(.[]; .model == $model
+              and .region == $region
+              and .version == $version)' \
+            "$FILE" > /dev/null; then
+
+            echo "Firmware already exists in records."
+
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+
+            {
+              echo "## Firmware already analyzed"
+              echo ""
+              echo "- Model: \`$MODEL\`"
+              echo "- Region: \`$REGION\`"
+              echo "- Version: \`$VERSION\`"
+              echo ""
+              echo "No download was performed."
+            } >> "$GITHUB_STEP_SUMMARY"
+
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ----------------------------------------
+      # Download firmware
+      # ----------------------------------------
+      - name: Download firmware
+        if: steps.record.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+
+          samloader download \
+            --no-extract \
             --model "$MODEL" \
             --region "$REGION" \
-            -j 8 \
-            --no-extract
+            --version "${{ steps.firmware.outputs.version }}" \
+            --out-file firmware.zip
 
-      # Locate downloaded firmware ZIP
-      - name: Locate firmware
-        id: firmware
-        shell: bash
+          test -s firmware.zip
+
+      # ----------------------------------------
+      # Install Samsung Firmware Analyzer
+      # ----------------------------------------
+      - name: Install Samsung Firmware Analyzer
+        if: steps.record.outputs.exists == 'false'
         run: |
           set -euo pipefail
 
-          mapfile -t files < <(find firmware -type f -name '*.zip')
+          API="https://api.github.com/repos/fthomys/samsung-firmware-analyzer/releases?per_page=20"
 
-          if [ "${#files[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one firmware ZIP"
-            printf '%s\n' "${files[@]}"
+          curl -fsSL "$API" > sfa-releases.json
+
+          URL=$(jq -r '
+            [.[] | .assets[]
+              | select(.name | test("linux-x86_64\\.tar\\.gz$"))
+              | .browser_download_url][0] // empty
+          ' sfa-releases.json)
+
+          if [ -z "$URL" ]; then
+            echo "::error::Cannot find Linux x86_64 SFA release"
             exit 1
           fi
 
-          FIRMWARE_FILE="${files[0]}"
+          curl -fL "$URL" -o sfa.tar.gz
 
-          echo "file=$FIRMWARE_FILE" >> "$GITHUB_OUTPUT"
-          echo "Firmware: $FIRMWARE_FILE"
+          mkdir -p sfa-bin
+          tar -xzf sfa.tar.gz -C sfa-bin
 
-      # Download SFA prebuilt binary from GitHub Releases
-      - name: Download Samsung Firmware Analyzer
-        shell: bash
+          BIN=$(find sfa-bin -type f -name sfa | head -n 1)
+
+          if [ -z "$BIN" ]; then
+            echo "::error::SFA binary not found"
+            exit 1
+          fi
+
+          install -m 755 "$BIN" /usr/local/bin/sfa
+
+          sfa --help
+
+      # ----------------------------------------
+      # Analyze firmware
+      # ----------------------------------------
+      - name: Analyze firmware
+        if: steps.record.outputs.exists == 'false'
         run: |
           set -euo pipefail
 
-          REPO="fthomys/samsung-firmware-analyzer"
+          sfa firmware.zip 2>&1 | tee firmware-report.txt
 
-          curl -fsSL \
-            "https://api.github.com/repos/${REPO}/releases/latest" \
-            -o tools/sfa-release.json
-
-          VERSION=$(jq -r '.tag_name' tools/sfa-release.json)
-
-          ASSET=$(jq -r '
-            .assets[]
-            | select(
-                (.name | test("linux.*(x86_64|amd64)|((x86_64|amd64).*linux)"; "i"))
-                and
-                (.name | test("\\.(tar\\.gz|tgz|tar\\.xz|zip)$"; "i"))
-                and
-                (.name | test("source|sha256|checksum"; "i") | not)
-              )
-            | .browser_download_url
-          ' tools/sfa-release.json | head -n 1)
-
-          if [ -z "$ASSET" ]; then
-            echo "::error::Linux x86_64 SFA release archive not found"
-            echo "Available release assets:"
-            jq -r '.assets[].name' tools/sfa-release.json
-            exit 1
-          fi
-
-          echo "SFA release: $VERSION"
-          echo "Downloading: $ASSET"
-
-          curl -fL "$ASSET" -o tools/sfa-archive
-
-          mkdir -p tools/sfa
-
-          case "$ASSET" in
-            *.tar.gz|*.tgz)
-              tar -xzf tools/sfa-archive -C tools/sfa
-              ;;
-            *.tar.xz)
-              tar -xJf tools/sfa-archive -C tools/sfa
-              ;;
-            *.zip)
-              unzip -o tools/sfa-archive -d tools/sfa
-              ;;
-            *)
-              echo "::error::Unsupported SFA archive format"
-              exit 1
-              ;;
-          esac
-
-          SFA_BIN=$(find tools/sfa -type f -name sfa | head -n 1)
-
-          if [ -z "$SFA_BIN" ]; then
-            echo "::error::SFA executable named 'sfa' not found"
-            find tools/sfa -type f
-            exit 1
-          fi
-
-          chmod +x "$SFA_BIN"
-
-          echo "SFA_BIN=$GITHUB_WORKSPACE/$SFA_BIN" >> "$GITHUB_ENV"
-
-          "$GITHUB_WORKSPACE/$SFA_BIN" --help
-
-      # Analyze firmware using SFA JSON output
-      - name: Analyze Firmware
-        id: analyze
-        env:
-          FIRMWARE_FILE: ${{ steps.firmware.outputs.file }}
-        shell: bash
+      # ----------------------------------------
+      # Add report to GitHub Actions summary
+      # ----------------------------------------
+      - name: Publish analysis report
+        if: steps.record.outputs.exists == 'false'
         run: |
-          set -euo pipefail
-
-          JSON_REPORT="reports/firmware-analysis.json"
-          REPORT="reports/firmware-report.md"
-
-          echo "Running SFA JSON analysis..."
-
-          "$SFA_BIN" --json "$FIRMWARE_FILE" > "$JSON_REPORT"
-
-          # Validate JSON
-          if ! jq empty "$JSON_REPORT"; then
-            echo "::error::SFA did not produce valid JSON"
-            cat "$JSON_REPORT"
-            exit 1
-          fi
-
-          # Extract firmware build code
-          BUILD_CODE=$(jq -r '.package.build.code // empty' "$JSON_REPORT")
-
-          if [ -z "$BUILD_CODE" ] || [ "$BUILD_CODE" = "null" ]; then
-            echo "::error::Cannot identify package.build.code from SFA JSON"
-            exit 1
-          fi
-
-          # Validate build code before using it in a release tag
-          if [[ ! "$BUILD_CODE" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::Invalid firmware build code: $BUILD_CODE"
-            exit 1
-          fi
-
-          echo "Firmware build code: $BUILD_CODE"
-
-          # Create a unique release tag for this model, region and build
-          RELEASE_TAG="firmware-${MODEL}-${REGION}-${BUILD_CODE}"
-
-          echo "build_code=$BUILD_CODE" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-
-          # Extract information from SFA JSON
-          DEVICE_MODEL=$(jq -r '.package.build.model // "Unknown"' "$JSON_REPORT")
-          BUILD_REGION=$(jq -r '.package.build.region // "Unknown"' "$JSON_REPORT")
-          ANDROID_VERSION=$(jq -r '.boot.os_version // "Unknown"' "$JSON_REPORT")
-          SECURITY_PATCH=$(jq -r '.boot.os_patch_level // "Unknown"' "$JSON_REPORT")
-          KERNEL_VERSION=$(jq -r '.kernel.info.release // "Unknown"' "$JSON_REPORT")
-          BOOTLOADER_REV=$(jq -r '.package.build.bootloader_rev // "Unknown"' "$JSON_REPORT")
-          BUILD_YEAR=$(jq -r '.package.build.year // "Unknown"' "$JSON_REPORT")
-          BUILD_MONTH=$(jq -r '.package.build.month // "Unknown"' "$JSON_REPORT")
-
           {
             echo "# Samsung Firmware Analysis"
-            echo
-            echo "## Firmware Information"
-            echo
+            echo ""
             echo "| Property | Value |"
             echo "|---|---|"
             echo "| Model | $MODEL |"
-            echo "| Region / CSC | $REGION |"
-            echo "| Firmware model | $DEVICE_MODEL |"
-            echo "| Build region | $BUILD_REGION |"
-            echo "| Build code | \`$BUILD_CODE\` |"
-            echo "| Android version | $ANDROID_VERSION |"
-            echo "| Security patch | $SECURITY_PATCH |"
-            echo "| Bootloader revision | $BOOTLOADER_REV |"
-            echo "| Build date | $BUILD_YEAR-$BUILD_MONTH |"
-            echo "| Kernel | \`$KERNEL_VERSION\` |"
-            echo "| Firmware ZIP | $(basename "$FIRMWARE_FILE") |"
-            echo
-            echo "## Security Checks"
-            echo
-          } > "$REPORT"
-
-          CHECK_COUNT=$(jq '.checks | length' "$JSON_REPORT")
-
-          if [ "$CHECK_COUNT" -eq 0 ]; then
-            echo "No security checks were reported." >> "$REPORT"
-          else
-            {
-              echo "| Check | Verdict | CVE |"
-              echo "|---|---|---|"
-
-              jq -r '
-                .checks[] |
-                "| \(.name // .id) | \(.verdict // "unknown") | \((.cves // []) | join(", ")) |"
-              ' "$JSON_REPORT"
-            } >> "$REPORT"
-          fi
-
-          {
-            echo
-            echo "## Analysis Details"
-            echo
-            echo '```json'
-            jq '{
-              package: .package,
-              boot: .boot,
-              kernel: .kernel,
-              checks: .checks,
-              contents: .contents,
-              contents_complete: .contents_complete,
-              notes: .notes
-            }' "$JSON_REPORT"
+            echo "| Region | $REGION |"
+            echo "| Firmware | ${{ steps.firmware.outputs.version }} |"
+            echo ""
+            echo "## Analysis Report"
+            echo ""
+            echo '```text'
+            cat firmware-report.txt
             echo '```'
-            echo
-            echo "---"
-            echo
-            echo "**Analysis completed successfully.**"
-            echo
-            echo "Build code: \`$BUILD_CODE\`"
-            echo
-            echo "Release tag: \`$RELEASE_TAG\`"
-          } >> "$REPORT"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          # Display report on GitHub Actions Run Summary
-          cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
-
-          echo "Analysis completed."
-          echo "Build code: $BUILD_CODE"
-          echo "Release tag: $RELEASE_TAG"
-
-      # Create GitHub Release only if this firmware build does not exist
-      - name: Create Firmware GitHub Release
-        id: release
+      # ----------------------------------------
+      # Save successful firmware record
+      # ----------------------------------------
+      - name: Save firmware record
+        if: steps.record.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-          FIRMWARE_FILE: ${{ steps.firmware.outputs.file }}
-          BUILD_CODE: ${{ steps.analyze.outputs.build_code }}
-          RELEASE_TAG: ${{ steps.analyze.outputs.release_tag }}
-        shell: bash
         run: |
           set -euo pipefail
 
-          JSON_REPORT="reports/firmware-analysis.json"
-          REPORT="reports/firmware-report.md"
+          FILE="firmware-records.json"
+          VERSION="${{ steps.firmware.outputs.version }}"
 
-          echo "Checking release: $RELEASE_TAG"
+          jq \
+            --arg model "$MODEL" \
+            --arg region "$REGION" \
+            --arg version "$VERSION" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '. + [{
+              model: $model,
+              region: $region,
+              version: $version,
+              analyzed_at: $date
+            }]' "$FILE" > records.tmp
 
-          if gh release view "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          mv records.tmp "$FILE"
 
-            echo "Release already exists."
-            echo "Skipping firmware upload."
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-            echo "created=false" >> "$GITHUB_OUTPUT"
-            echo "release_url=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url -q .url)" >> "$GITHUB_OUTPUT"
+          git add "$FILE"
 
-            {
-              echo
-              echo "## GitHub Release"
-              echo
-              echo "**Already exists:** [$RELEASE_TAG]($(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url -q .url))"
-              echo
-              echo "Firmware upload skipped because this build has already been released."
-            } >> "$GITHUB_STEP_SUMMARY"
-
-            exit 0
+          if ! git diff --cached --quiet; then
+            git commit -m "Add firmware record: $MODEL $REGION $VERSION"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
-
-          echo "Creating new firmware release..."
-
-          RELEASE_TITLE="${MODEL} ${REGION} ${BUILD_CODE}"
-
-          gh release create "$RELEASE_TAG" \
-            "$FIRMWARE_FILE" \
-            "$JSON_REPORT" \
-            "$REPORT" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$RELEASE_TITLE" \
-            --notes-file "$REPORT"
-
-          RELEASE_URL=$(gh release view "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --json url -q .url)
-
-          echo "created=true" >> "$GITHUB_OUTPUT"
-          echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
-
-          {
-            echo
-            echo "## GitHub Release"
-            echo
-            echo "**Created:** [$RELEASE_TITLE]($RELEASE_URL)"
-            echo
-            echo "Uploaded assets:"
-            echo
-            echo "- Firmware ZIP"
-            echo "- SFA JSON report"
-            echo "- Markdown report"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # Keep the reports as artifacts; firmware itself is stored in GitHub Release
-      - name: Upload Analysis Reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: samsung-firmware-analysis-${{ inputs.model }}-${{ inputs.region }}
-          path: |
-            reports/firmware-analysis.json
-            reports/firmware-report.md
-          if-no-files-found: warn
-          retention-days: 30
